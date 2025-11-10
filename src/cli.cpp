@@ -17,6 +17,7 @@
  * ===============================================================
  * 
  *  - Made by: @kernelwernel (https://github.com/kernelwernel)
+ *  - Co-developed by: Requiem (https://github.com/NotRequiem)
  *  - Repository: https://github.com/kernelwernel/VMAware
  *  - License: MIT
  */ 
@@ -25,6 +26,7 @@
 #include <iostream>
 #include <vector>
 #include <cstdint>
+#include <chrono>
 
 #if (defined(__GNUC__) || defined(__linux__))
     #include <unistd.h>
@@ -37,6 +39,7 @@
 #if (defined(_MSC_VER) || defined(_WIN32) || defined(_WIN64) || defined(__MINGW32__))
     #define CLI_WINDOWS 1
     #define WIN32_LEAN_AND_MEAN
+    #define NOMINMAX
     #include <windows.h>
 #else
     #define CLI_WINDOWS 0
@@ -48,8 +51,8 @@
 
 #include "vmaware.hpp"
 
-constexpr const char* ver = "2.4.1";
-constexpr const char* date = "June 2025";
+constexpr const char* ver = "2.5.0";
+constexpr const char* date = "September 2025";
 
 std::string bold = "\033[1m";
 std::string underline = "\033[4m";
@@ -78,6 +81,7 @@ enum arg_enum : u8 {
     CONCLUSION,
     NUMBER,
     TYPE,
+    OUTPUT,
     NOTES,
     HIGH_THRESHOLD,
     NO_ANSI,
@@ -85,6 +89,7 @@ enum arg_enum : u8 {
     VERBOSE,
     ENUMS,
     DETECTED_ONLY,
+    JSON,
     NULL_ARG
 };
 
@@ -109,37 +114,40 @@ std::string disabled = ("[" + grey + "  DISABLED  " + ansi_exit + "]");
 class win_ansi_enabler_t
 {
 public:
-  win_ansi_enabler_t()
-  {
-    m_set = FALSE;
-    m_out = GetStdHandle(STD_OUTPUT_HANDLE);
-    m_old = 0;
-    if(m_out != NULL && m_out != INVALID_HANDLE_VALUE)
+    win_ansi_enabler_t()
+        : m_set(FALSE),
+        m_old(0),
+        m_out(GetStdHandle(STD_OUTPUT_HANDLE))
     {
-      if(GetConsoleMode(m_out, &m_old) != FALSE)
-      {
-        m_set = SetConsoleMode(m_out, m_old | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-      }
+        if (m_out != nullptr && m_out != INVALID_HANDLE_VALUE)
+        {
+            if (GetConsoleMode(m_out, &m_old) != FALSE)
+            {
+                m_set = SetConsoleMode(m_out, m_old | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
     }
-  }
-  ~win_ansi_enabler_t()
-  {
-    if(m_set != FALSE)
+
+    ~win_ansi_enabler_t()
     {
-      SetConsoleMode(m_out, m_old);
+        if (m_set != FALSE)
+        {
+            SetConsoleMode(m_out, m_old);
+        }
     }
-  }
+
 private:
-  win_ansi_enabler_t(win_ansi_enabler_t const&);
+    win_ansi_enabler_t(win_ansi_enabler_t const&) = delete;
+
 private:
-  BOOL m_set;
-  DWORD m_old;
-  HANDLE m_out;
+    bool m_set;
+    DWORD m_old;
+    HANDLE m_out;
 };
 #endif
 
 
-[[noreturn]] void help(void) {
+[[noreturn]] static void help(void) {
     std::cout << 
 R"(Usage: 
  vmaware [option] [extra]
@@ -157,6 +165,7 @@ Options:
  -c | --conclusion  returns the conclusion message string
  -n | --number      returns the number of VM detection techniques it performs
  -t | --type        returns the VM type (if a VM was found)
+ -o | --output      set the output path for files, specifically with the --json command
 
 Extra:
  --disable-notes    no notes will be provided
@@ -165,24 +174,27 @@ Extra:
  --dynamic          allow the conclusion message to be dynamic (8 possibilities instead of only 2)
  --verbose          add more information to the output
  --enums            display the technique enum name used by the lib
+ --detected-only    only display the techniques that were detected 
+ --json             output a json-formatted file of the results
 )";
 
     std::exit(0);
 }
 
-[[noreturn]] void version(void) {
+[[noreturn]] static void version(void) {
     std::cout << "vmaware " << "v" << ver << " (" << date << ")\n\n" <<
-    "Derived project of VMAware library at https://github.com/kernelwernel/VMAware"
-    "License GPLv3+:\nGNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n" << 
+    "Derived project of VMAware library at https://github.com/kernelwernel/VMAware\n"
+    "License MIT:<https://opensource.org/license/mit>.\n" << 
     "This is free software: you are free to change and redistribute it.\n" <<
     "There is NO WARRANTY, to the extent permitted by law.\n" <<
-    "Developed and maintained by kernelwernel and Requiem,\n" << 
-    "see https://github.com/kernelwernel and https://github.com/NotRequiem\n";
 
+    "Developed and maintained by kernelwernel and Requiem,\n" << 
+    "see https://github.com/kernelwernel and https://github.com/NotRequiem\n" <<
+    "For any inquiries, contact us on Discord at shenzken or kr.nl, or email us at jeanruyv@gmail.com\n";
     std::exit(0);
 }
 
-const char* color(const u8 score) {
+static const char* color(const u8 score) {
     if (arg_bitset.test(NO_ANSI)) {
         return "";
     }
@@ -207,8 +219,7 @@ const char* color(const u8 score) {
     return "";
 }
 
-
-[[noreturn]] void brand_list() {
+[[noreturn]] static void brand_list() {
     std::cout << 
 R"(VirtualBox
 VMware
@@ -253,7 +264,7 @@ Intel KGT (Trusty)
 Microsoft Azure Hyper-V
 Xbox NanoVisor (Hyper-V)
 SimpleVisor
-Hyper-V artifact (not an actual VM)
+Hyper-V artifact (host with Hyper-V enabled)
 User-mode Linux
 IBM PowerVM
 Google Compute Engine (KVM)
@@ -284,8 +295,8 @@ UTM
 }
 
 
+static bool is_admin() {
 #if (CLI_LINUX)
-bool is_admin() {
     const uid_t uid  = getuid();
     const uid_t euid = geteuid();
 
@@ -295,46 +306,52 @@ bool is_admin() {
     );
 
     return is_root;
-}
+#elif (WINDOWS)
+    bool is_admin = false;
+    HANDLE hToken = nullptr;
+    if (OpenProcessToken(reinterpret_cast<HANDLE>(-1LL), TOKEN_QUERY, &hToken)) {
+        TOKEN_ELEVATION elevation{};
+        DWORD dwSize;
+        if (GetTokenInformation(hToken, TokenElevation, &elevation, sizeof(elevation), &dwSize)) {
+            if (elevation.TokenIsElevated)
+                is_admin = true;
+        }
+        CloseHandle(hToken);
+    }
+    return is_admin;
 #endif
+}
 
-
-bool are_perms_required(const VM::enum_flags flag) {
 #if (CLI_LINUX)
+static bool are_perms_required(const VM::enum_flags flag) {
     if (is_admin()) {
         return false;
     }
 
     switch (flag) {
-        case VM::VBOX_DEFAULT: 
-        case VM::VMWARE_DMESG: 
-        case VM::DMIDECODE: 
-        case VM::DMESG: 
-        case VM::QEMU_USB: 
-        case VM::KMSG: 
-        case VM::SMBIOS_VM_BIT: return true;
-        default: return false;
+    case VM::VMWARE_DMESG:
+    case VM::DMIDECODE:
+    case VM::DMESG:
+    case VM::QEMU_USB:
+    case VM::KMSG:
+    case VM::SMBIOS_VM_BIT: return true;
+    default: return false;
     }
-#else 
-    (void)flag;
-    return false;
-#endif
 }
+#endif
 
-
-bool is_disabled(const VM::enum_flags flag) {
+static bool is_disabled(const VM::enum_flags flag) {
     if (arg_bitset.test(ALL)) {
         return false;
     }
 
     switch (flag) {
-        case VM::VMWARE_DMESG: 
+        case VM::VMWARE_DMESG: return true;
         default: return false;
     }
 }
 
-
-bool is_unsupported(VM::enum_flags flag) {
+static bool is_unsupported(VM::enum_flags flag) {
     // is cross-platform?
     if (
         (flag >= VM::HYPERVISOR_BIT) &&
@@ -363,8 +380,7 @@ bool is_unsupported(VM::enum_flags flag) {
     #endif
 }
 
-
-std::bitset<max_bits> settings() {
+static std::bitset<max_bits> settings() {
     std::bitset<max_bits> tmp;
 
     if (arg_bitset.test(HIGH_THRESHOLD)) {
@@ -383,7 +399,7 @@ std::bitset<max_bits> settings() {
 }
 
 // just a simple string replacer
-void replace(std::string &text, const std::string &original, const std::string &new_brand) {
+static void replace(std::string &text, const std::string &original, const std::string &new_brand) {
     size_t start_pos = 0;
     while ((start_pos = text.find(original, start_pos)) != std::string::npos) {
         text.replace(start_pos, original.length(), new_brand);
@@ -391,13 +407,12 @@ void replace(std::string &text, const std::string &original, const std::string &
     }
 }
 
-bool is_vm_brand_multiple(const std::string& vm_brand) {
+static bool is_vm_brand_multiple(const std::string& vm_brand) {
     return (vm_brand.find(" or ") != std::string::npos);
 }
 
 
-
-std::string vm_description(const std::string& vm_brand) {
+static std::string vm_description(const std::string& vm_brand) {
 
     // if there's multiple brands, return null
     if (is_vm_brand_multiple(vm_brand)) {
@@ -449,7 +464,7 @@ std::string vm_description(const std::string& vm_brand) {
         { brands::AZURE_HYPERV, "Azure Hyper-V is Microsoft's cloud-optimized hypervisor variant powering Azure VMs. Implements Azure-specific virtual devices like NVMe Accelerated Networking and vTPMs. Supports nested virtualization for running Hyper-V/containers within Azure VMs, enabling cloud-based CI/CD pipelines and dev/test environments." },
         { brands::NANOVISOR, "NanoVisor is a Hyper-V modification serving as the host OS of Xbox's devices: the Xbox System Software. It contains 2 partitions: the \"Exclusive\" partition is a custom VM for games, while the other partition, called the \"Shared\" partition is a custom VM for running multiple apps including the OS itself. The OS was based on Windows 8 Core at the Xbox One launch in 2013." },
         { brands::SIMPLEVISOR, "SimpleVisor is a minimalist Intel VT-x hypervisor by Alex Ionescu for Windows/Linux research. Demonstrates EPT-based memory isolation and hypercall handling. Used to study VM escapes and hypervisor rootkits, with hooks for intercepting CR3 changes and MSR accesses." },
-        { brands::HYPERV_ARTIFACT, "The CLI detected Hyper-V operating as a Type 1 hypervisor, not as a guest virtual machine. Although your hardware/firmware signatures match Microsoft's Hyper-V architecture, we determined that you're running on baremetal, with the help of our \"Hyper-X\" mechanism that differentiates between the root partition (host OS) and guest VM environments. This prevents false positives, as Windows sometimes runs under Hyper-V (type 1) hypervisor." },
+        { brands::HYPERV_ARTIFACT, "VMAware detected Hyper-V operating as a Type 1 hypervisor, not as a guest virtual machine. Although your hardware/firmware signatures match Microsoft's Hyper-V architecture, we determined that you're running on baremetal, with the help of our \"Hyper-X\" mechanism that differentiates between the root partition (host OS) and guest VM environments. This prevents false positives, as Windows sometimes runs under Hyper-V (type 1) hypervisor." },
         { brands::UML, "User-Mode Linux (UML) allows running Linux kernels as user-space processes using ptrace-based virtualization. Primarily used for kernel debugging and network namespace testing. Offers lightweight isolation without hardware acceleration, but requires host/guest kernel version matching for stable operation." },
         { brands::POWERVM, "IBM PowerVM is a type 1 hypervisor for POWER9/10 systems, supporting Live Partition Mobility and Shared Processor Pools. Implements VIOS (Virtual I/O Server) for storage/networking virtualization, enabling concurrent AIX, IBM i, and Linux workloads with RAS features like predictive failure analysis." },
         { brands::GCE, "Google Compute Engine (GCE) utilizes KVM-based virtualization with custom Titanium security chips for hardware root of trust. Features live migration during host maintenance and shielded VMs with UEFI secure boot. Underpins Google Cloud's Confidential Computing offering using AMD SEV-SNP memory encryption." },
@@ -472,7 +487,7 @@ std::string vm_description(const std::string& vm_brand) {
         { brands::QIHOO, "360 sandbox is a part of 360 Total Security. Similar to other sandbox software, it provides a virtualized environment where potentially malicious or untrusted programs can run without affecting the actual system. Qihoo 360 Sandbox is commonly used for testing unknown applications, analyzing malware behavior, and protecting users from zero-day threats." },
         { brands::NSJAIL, "nsjail is a process isolation tool for Linux. It utilizes Linux namespace subsystem, resource limits, and the seccomp-bpf syscall filters of the Linux kernel. It can be used for isolating networking services, CTF challenges, and containing invasive syscall-level OS fuzzers." },
         { brands::DBVM, "DBVM is a ultra-lightweight virtual machine host that makes Windows run in a virtual machine so that Cheat Engine can operate at a higher level than the OS using a device driver. Instead of virtualizing devices it generally passes on interrupts unaltered meaning it has a very small impact on performance." },
-        { brands::UTM, "UTM for macOS is a free, open‑source virtualization and emulation app that brings full‑featured virtual machines to both Intel and Apple Silicon Macs. It employs Apple's Hypervisor virtualization framework to run ARM64 operating systems on Apple Silicon at near native speeds. On other architectures, it employs software emulation through QEMU." },
+        { brands::UTM, "UTM for macOS is a free, open-source virtualization and emulation app that brings full-featured virtual machines to both Intel and Apple Silicon Macs. It employs Apple's Hypervisor virtualization framework to run ARM64 operating systems on Apple Silicon at near native speeds. On other architectures, it employs software emulation through QEMU." },
         { brands::NULL_BRAND, "Indicates no detectable virtualization brand. This result may occur on bare-metal systems, unsupported/obscure hypervisors, or when anti-detection techniques (e.g., VM escaping) are employed by the guest environment." }
     };
 
@@ -483,6 +498,7 @@ std::string vm_description(const std::string& vm_brand) {
 
     return "";
 }
+
 
 /**
  * @brief Check for any.run driver presence
@@ -501,10 +517,10 @@ std::string vm_description(const std::string& vm_brand) {
         /*lpFileName*/TEXT("\\\\?\\\\A3E64E55_fl"),
         /*dwDesiredAccess*/GENERIC_READ,
         /*dwShareMode*/0,
-        /*lpSecurityAttributes*/NULL,
+        /*lpSecurityAttributes*/nullptr,
         /*dwCreationDisposition*/OPEN_EXISTING,
         /*dwFlagsAndAttributes*/0,
-        /*hTemplateFile*/NULL
+        /*hTemplateFile*/nullptr
     );
 
     if (hFile == INVALID_HANDLE_VALUE) {
@@ -524,13 +540,13 @@ std::string vm_description(const std::string& vm_brand) {
 #else
     NTSTATUS status;
 
-    HMODULE hNtdll = GetModuleHandle(_T("ntdll.dll"));
-    if (!hNtdll) {
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (!ntdll) {
         return false;
     }
 
     using NtCreateFile_t = NTSTATUS(
-        NTAPI*)(
+        __stdcall*)(
             PHANDLE,
             ACCESS_MASK,
             POBJECT_ATTRIBUTES,
@@ -543,17 +559,17 @@ std::string vm_description(const std::string& vm_brand) {
             PVOID,
             ULONG
             );
-    using NtClose_t = NTSTATUS(NTAPI*)(HANDLE);
-    using RtlInitUnicodeString_t = VOID(NTAPI*)(PUNICODE_STRING, PCWSTR);
+    using NtClose_t = NTSTATUS(__stdcall*)(HANDLE);
+    using RtlInitUnicodeString_t = VOID(__stdcall*)(PUNICODE_STRING, PCWSTR);
 
 #pragma warning(push)
 #pragma warning(disable:4191)
     auto pRtlInitUnicodeString = reinterpret_cast<RtlInitUnicodeString_t>(
-        GetProcAddress(hNtdll, "RtlInitUnicodeString"));
+        GetProcAddress(ntdll, "RtlInitUnicodeString"));
     auto pNtCreateFile = reinterpret_cast<NtCreateFile_t>(
-        GetProcAddress(hNtdll, "NtCreateFile"));
+        GetProcAddress(ntdll, "NtCreateFile"));
     auto pNtClose = reinterpret_cast<NtClose_t>(
-        GetProcAddress(hNtdll, "NtClose"));
+        GetProcAddress(ntdll, "NtClose"));
 #pragma warning(pop)
 
     if (!pRtlInitUnicodeString || !pNtCreateFile || !pNtClose) {
@@ -566,19 +582,19 @@ std::string vm_description(const std::string& vm_brand) {
     HANDLE hFile;
     IO_STATUS_BLOCK iosb = { { 0 } };
     OBJECT_ATTRIBUTES attrs{};
-    InitializeObjectAttributes(&attrs, &name, 0, NULL, NULL);
+    InitializeObjectAttributes(&attrs, &name, 0, nullptr, nullptr);
 
     status = pNtCreateFile(
         /*FileHandle*/&hFile,
         /*DesiredAccess*/GENERIC_READ | SYNCHRONIZE,
         /*ObjectAttributes*/&attrs,
         /*IoStatusBlock*/&iosb,
-        /*AllocationSize*/NULL,
+        /*AllocationSize*/nullptr,
         /*FileAttributes*/FILE_ATTRIBUTE_DIRECTORY,
         /*ShareAccess*/FILE_SHARE_READ,
         /*CreateDisposition*/FILE_OPEN,
         /*CreateOptions*/FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-        /*EaBuffer*/NULL,
+        /*EaBuffer*/nullptr,
         /*EaLength*/0
     );
 
@@ -598,7 +614,7 @@ std::string vm_description(const std::string& vm_brand) {
 #endif
 }
 
-void checker(const VM::enum_flags flag, const char* message) {
+static void checker(const VM::enum_flags flag, const char* message) {
     std::string enum_name = "";
 
     if (arg_bitset.test(ENUMS)) {
@@ -606,7 +622,8 @@ void checker(const VM::enum_flags flag, const char* message) {
     }
 
     if (is_disabled(flag)) {
-        std::cout << disabled << " Skipped " << message << enum_name << "\n";
+        if (!arg_bitset.test(DETECTED_ONLY))
+            std::cout << disabled << " Skipped " << message << enum_name << "\n";
         disabled_count++;
         return;
     }
@@ -646,7 +663,7 @@ void checker(const VM::enum_flags flag, const char* message) {
 
 // overload for std::function, this is specific for any.run techniques
 // that are embedded in the CLI because it was removed in the lib as of 2.0
-void checker(const std::function<bool()>& func, const char* message) {
+static void checker(const std::function<bool()>& func, const char* message) {
 #if (!CLI_WINDOWS)
     if (arg_bitset.test(VERBOSE)) {
         unsupported_count++;
@@ -658,6 +675,10 @@ void checker(const std::function<bool()>& func, const char* message) {
 #endif
 
     const bool result = func();
+
+    if (arg_bitset.test(DETECTED_ONLY) && !result) {
+        return;
+    }
 
     std::cout <<
         (result ? detected : not_detected) <<
@@ -676,9 +697,9 @@ const bool is_anyrun_driver = anyrun_driver();
 const bool is_anyrun = (is_anyrun_directory || is_anyrun_driver);
 
 
-void general() {
+static void general() {
     bool notes_enabled = false;
-
+    
     if (arg_bitset.test(NO_ANSI)) {
         detected = ("[  DETECTED  ]");
         not_detected = ("[NOT DETECTED]");
@@ -686,7 +707,7 @@ void general() {
         no_perms = ("[  NO PERMS  ]");
         note = ("[    NOTE    ]");               
         disabled = ("[  DISABLED  ]");
-
+        
         bold = "";
         underline = "";
         ansi_exit = "";
@@ -708,7 +729,13 @@ void general() {
         if (notes_enabled && !is_admin()) {
             std::cout << note << " Running under root might give better results\n";
         }
+    #elif (CLI_WINDOWS)
+        if (!is_admin()) {
+            std::cout << note << " Not running as admin - NVRAM detections will be disabled.\n";
+        }
     #endif
+
+    const auto t1 = std::chrono::high_resolution_clock::now();
 
     checker(VM::VMID, "VMID");
     checker(VM::CPU_BRAND, "CPU brand");
@@ -726,11 +753,8 @@ void general() {
     checker(VM::DMESG, "dmesg output");
     checker(VM::HWMON, "hwmon presence");
     checker(VM::DLL, "DLLs");
-    checker(VM::REGISTRY_KEYS, "registry keys");
     checker(VM::WINE, "Wine");
     checker(VM::HWMODEL, "hw.model");
-    checker(VM::DISK_SIZE, "disk size");
-    checker(VM::VBOX_DEFAULT, "VBox default specs");
     checker(VM::PROCESSES, "processes");
     checker(VM::LINUX_USER_HOST, "default Linux user/host");
     checker(VM::GAMARUE, "gamarue ransomware technique");
@@ -739,8 +763,8 @@ void general() {
     checker(VM::MAC_IOKIT, "MacOS registry IO-kit");
     checker(VM::IOREG_GREP, "IO registry grep");
     checker(VM::MAC_SIP, "MacOS SIP");
-    checker(VM::REGISTRY_VALUES, "registry values");
-    checker(VM::AUDIO, "audio device");
+    checker(VM::AUDIO, "audio devices");
+    checker(VM::DEVICE_HANDLES, "device handles");
     checker(VM::VPC_INVALID, "VPC invalid instructions");
     checker(VM::SIDT, "SIDT");
     checker(VM::SGDT, "SGDT");
@@ -753,7 +777,6 @@ void general() {
     checker(VM::VMWARE_STR, "STR instruction");
     checker(VM::VMWARE_BACKDOOR, "VMware IO port backdoor");
     checker(VM::MUTEX, "mutex strings");
-    checker(VM::ODD_CPU_THREADS, "odd thread count number");
     checker(VM::INTEL_THREAD_MISMATCH, "Intel thread count mismatch");
     checker(VM::XEON_THREAD_MISMATCH, "Intel Xeon thread count mismatch");
     checker(VM::AMD_THREAD_MISMATCH, "AMD thread count mismatch");
@@ -783,18 +806,15 @@ void general() {
     checker(VM::DISK_SERIAL, "disk serial number");
     checker(VM::IVSHMEM, "IVSHMEM device");
     checker(VM::GPU_CAPABILITIES, "GPU capabilities");
-    checker(VM::LOGICAL_PROCESSORS, "logical processor count");
-    checker(VM::PHYSICAL_PROCESSORS, "physical processor count");
     checker(VM::POWER_CAPABILITIES, "power capabilities");
     checker(VM::QEMU_FW_CFG, "QEMU fw_cfg device");
     checker(VM::VIRTUAL_PROCESSORS, "virtual processors");
-    checker(VM::HYPERV_QUERY, "hypervisor query");
+    checker(VM::HYPERVISOR_QUERY, "hypervisor query");
     checker(VM::AMD_SEV, "AMD-SEV MSR");
     checker(VM::VIRTUAL_REGISTRY, "registry emulation");
     checker(VM::FIRMWARE, "firmware");
     checker(VM::FILE_ACCESS_HISTORY, "low file access count");
     checker(VM::NSJAIL_PID, "nsjail PID");
-    checker(VM::TPM, "TPM manufacturer");
     checker(VM::PCI_DEVICES, "PCI vendor/device ID");
     checker(VM::ACPI_SIGNATURE, "ACPI device signatures");
     checker(VM::TRAP, "hypervisor interception");
@@ -802,8 +822,17 @@ void general() {
     checker(VM::BLOCKSTEP, "single step with trap flag");
     checker(VM::DBVM, "Dark Byte's hypervisor");
     checker(VM::BOOT_LOGO, "boot logo");
-    checker(VM::MAC_UTM, "UTM VM");
+    checker(VM::MAC_SYS, "system profiler");
+    checker(VM::OBJECTS, "objects");
+    checker(VM::NVRAM, "NVRAM");
+    checker(VM::SMBIOS_INTEGRITY, "SMBIOS integrity");
+    checker(VM::EDID, "EDID");
+    checker(VM::CPU_HEURISTIC, "CPU heuristics");
+    checker(VM::CLOCK, "system timers");
+    checker(VM::LBR, "LBR");
     // ADD NEW TECHNIQUE CHECKER HERE
+
+    const auto t2 = std::chrono::high_resolution_clock::now();
 
     std::printf("\n");
 
@@ -835,7 +864,7 @@ void general() {
     // type manager
     {
         if (is_vm_brand_multiple(vm.brand) == false) {
-            std::string color = "";
+            std::string current_color = "";
             std::string &type = vm.type;
 
             if (is_anyrun && (type == brands::NULL_BRAND)) {
@@ -843,12 +872,12 @@ void general() {
             }
 
             if (type == brands::NULL_BRAND) {
-                color = red;
+                current_color = red;
             } else {
-                color = green;
+                current_color = green;
             }
 
-            std::cout << bold << "VM type: " << ansi_exit <<  color << type << ansi_exit << "\n";
+            std::cout << bold << "VM type: " << ansi_exit << current_color << type << ansi_exit << "\n";
         }
     }
 
@@ -901,6 +930,18 @@ void general() {
     }
 
 
+    // hardened environment detection manager 
+    {
+        std::cout << bold << "VM hardening: " << ansi_exit;
+
+        if (VM::is_hardened()) {
+            std::cout << green << "found" << ansi_exit << "\n";
+        } else {
+            std::cout << grey << "not found" << ansi_exit << "\n";
+        }
+    }
+
+
     // misc manager
     {
         if (arg_bitset.test(VERBOSE)) {
@@ -908,6 +949,9 @@ void general() {
             std::cout << bold << "Supported detections: " << ansi_exit << static_cast<u32>(supported_count) << "\n";
             std::cout << bold << "No permission detections: " << ansi_exit << static_cast<u32>(no_perms_count) << "\n";
             std::cout << bold << "Disabled detections: " << ansi_exit << static_cast<u32>(disabled_count) << "\n";
+
+            const std::chrono::duration<double, std::milli> elapsed = t2 - t1;
+            std::cout << bold << "Execution speed: " << ansi_exit << elapsed.count() << "ms\n";
         }
 
         std::printf("\n");
@@ -917,7 +961,6 @@ void general() {
     // description manager
     {
         if (vm.brand != brands::NULL_BRAND) {
-
             const std::string description = vm_description(vm.brand);
 
             if (!description.empty()) {
@@ -981,7 +1024,7 @@ void general() {
 
         std::cout
             << bold
-            << "====== CONCLUSION: "
+            << "\n====== CONCLUSION: "
             << ansi_exit
             << conclusion_color << conclusion << " " << ansi_exit
             << bold
@@ -997,6 +1040,69 @@ void general() {
             std::cout << note << " If you found a false positive, please make sure to create an issue at https://github.com/kernelwernel/VMAware/issues\n\n";
         }
     }
+
+#if (WINDOWS)
+    std::cout << "Press Enter to exit...";
+    std::cin.get();
+#endif
+}
+
+
+static void generate_json(const std::string &output) {
+    std::vector<std::string> json = {};
+
+    json.push_back("{");
+    json.push_back("\n\t\"is_detected\": ");
+    json.push_back(VM::detect() ? "true," : "false,");
+    json.push_back("\n\t\"brand\": \"");
+    json.push_back(VM::brand());
+    json.push_back("\",");
+    json.push_back("\n\t\"conclusion\": \"");
+    json.push_back(VM::conclusion());
+    json.push_back("\",");
+    json.push_back("\n\t\"percentage\": ");
+    json.push_back(std::to_string(VM::percentage()));
+    json.push_back(",");
+    json.push_back("\n\t\"detected_technique_count\": ");
+    json.push_back(std::to_string(VM::technique_count));
+    json.push_back(",");
+    json.push_back("\n\t\"vm_type\": \"");
+    json.push_back(VM::type());
+    json.push_back("\",");
+    json.push_back("\n\t\"is_hardened\": ");
+    json.push_back(VM::is_hardened() ? "true," : "false,");
+    json.push_back("\n\t\"detected_techniques\": [");
+
+    std::vector<VM::enum_flags> detected_status = VM::detected_enums();
+
+    if (detected_status.size() == 0) {
+        json.push_back("]\n}");
+    } else {
+        for (size_t i = 0; i < detected_status.size(); i++) {
+            json.push_back("\n\t\t\"");
+            json.push_back(VM::flag_to_string(detected_status.at(i)));
+
+            if (i == detected_status.size() - 1) {
+                json.push_back("\"");
+            } else {
+                json.push_back("\",");
+            }
+        }
+
+        json.push_back("\n\t]\n}");
+    }
+        
+    std::ofstream file(output);
+    if (!file) {
+        std::cerr << "Failed to open/create file\n";
+        return;
+    }
+
+    for (const auto& line : json) {
+        file << line;
+    }
+
+    file.close();
 }
 
 
@@ -1018,7 +1124,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    static constexpr std::array<std::pair<const char*, arg_enum>, 31> table {{
+    static constexpr std::array<std::pair<const char*, arg_enum>, 32> table {{
         { "-h", HELP },
         { "-v", VERSION },
         { "-a", ALL },
@@ -1030,6 +1136,7 @@ int main(int argc, char* argv[]) {
         { "-l", BRAND_LIST },
         { "-n", NUMBER },
         { "-t", TYPE },
+        { "-o", OUTPUT },
         { "help", HELP },
         { "--help", HELP },
         { "--version", VERSION },
@@ -1049,9 +1156,11 @@ int main(int argc, char* argv[]) {
         { "--enums", ENUMS },
         { "--no-ansi", NO_ANSI },
         { "--detected-only", DETECTED_ONLY },
+        { "--json", JSON }
     }};
 
     std::string potential_null_arg = "";
+    std::string potential_output_arg = "results.json";
 
     for (i32 i = 1; i < argc; ++i) {
         const char* arg_string = argv[i];
@@ -1061,10 +1170,17 @@ int main(int argc, char* argv[]) {
         });
 
         if (it == table.end()) {
-            arg_bitset.set(NULL_ARG);
-            potential_null_arg = arg_string;
-        }
-        else {
+            if (arg_bitset.test(OUTPUT)) {
+                std::ofstream file(arg_string);
+                if (file.good()) {
+                    potential_output_arg = arg_string;
+                }
+                arg_bitset.set(OUTPUT, false);
+            } else {
+                arg_bitset.set(NULL_ARG);
+                potential_null_arg = arg_string;
+            }
+        } else {
             arg_bitset.set(it->second);
         }
     }
@@ -1093,6 +1209,11 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    if (arg_bitset.test(JSON)) {
+        generate_json(potential_output_arg);
+        return 0;
+    }
+
     // critical returners
     const u32 returners = (
         static_cast<u32>(arg_bitset.test(STDOUT)) +
@@ -1110,21 +1231,21 @@ int main(int argc, char* argv[]) {
         }
 
         if (arg_bitset.test(STDOUT)) {
-            return (!VM::detect(VM::NO_MEMO, settings()));
+            return (!VM::detect(settings()));
         }
 
         if (arg_bitset.test(PERCENT)) {
-            std::cout << static_cast<u32>(VM::percentage(VM::NO_MEMO, settings())) << "\n";
+            std::cout << static_cast<u32>(VM::percentage(settings())) << "\n";
             return 0;
         }
 
         if (arg_bitset.test(DETECT)) {
-            std::cout << VM::detect(VM::NO_MEMO, settings()) << "\n";
+            std::cout << VM::detect(settings()) << "\n";
             return 0;
         }
 
         if (arg_bitset.test(BRAND)) {
-            std::string brand = VM::brand(VM::NO_MEMO, VM::MULTIPLE, settings());
+            std::string brand = VM::brand(VM::MULTIPLE, settings());
             
             if (is_anyrun && (brand == brands::NULL_BRAND)) {
                 brand = "ANY.RUN";
@@ -1136,7 +1257,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (arg_bitset.test(TYPE)) {
-            std::string type = VM::type(VM::NO_MEMO, VM::MULTIPLE, settings());
+            std::string type = VM::type(VM::MULTIPLE, settings());
 
             if (is_anyrun && (type == brands::NULL_BRAND)) {
                 type = "Sandbox";
@@ -1148,8 +1269,8 @@ int main(int argc, char* argv[]) {
         }
 
         if (arg_bitset.test(CONCLUSION)) {
-            std::string conclusion = VM::conclusion(VM::NO_MEMO, VM::MULTIPLE, settings());
-            
+            std::string conclusion = VM::conclusion(VM::MULTIPLE, settings());
+
             if (is_anyrun) {
                 const std::string original = brands::NULL_BRAND;
                 const std::string new_brand = "ANY.RUN";
